@@ -609,7 +609,7 @@ static void tbv_dmabuf_cache_free(struct tbv_dmabuf_cache *cache)
 		dma_free_coherent(cache->dev, SZ_2M, cache->staging, cache->staging_dma);
 		atomic64_sub(SZ_2M, &dmabuf_cache_bytes);
 	}
-	kfree(cache->frames);
+	kvfree(cache->frames);
 	put_device(cache->dev);
 	kfree(cache);
 }
@@ -652,7 +652,7 @@ static int tbv_dmabuf_cache_get(struct tbv_dmabuf_lane *lane, bool tx, bool host
 			goto out;
 		}
 		cache->dev = get_device(lane->dev);
-		cache->frames = kcalloc(TBV_DMABUF_BATCH_FRAMES, sizeof(*cache->frames), GFP_KERNEL);
+		cache->frames = kvcalloc(TBV_DMABUF_BATCH_FRAMES, sizeof(*cache->frames), GFP_KERNEL);
 		if (!cache->frames) {
 			tbv_dmabuf_cache_free(cache);
 			ret = -ENOMEM;
@@ -770,7 +770,7 @@ static void tbv_dmabuf_batch_drop(struct tbv_dmabuf_batch *batch, bool abort)
 			dma_free_coherent(lane->dev, lane->staging_bytes,
 					  lane->staging, lane->staging_dma);
 		if (!lane->cache)
-			kfree(lane->frames);
+			kvfree(lane->frames);
 		if (lane->rail)
 			tbv_rail_put(lane->rail);
 	}
@@ -920,12 +920,19 @@ static int tbv_dmabuf_lane_alloc(struct tbv_dmabuf_lane *lane,
 		if (ret)
 			return ret;
 	} else {
-		lane->frames = kcalloc(lane->count, sizeof(*lane->frames), GFP_KERNEL);
+		/* Frame metadata is CPU-only: it need not be physically
+		 * contiguous, so large batches survive fragmented memory. */
+		lane->frames = kvcalloc(lane->count, sizeof(*lane->frames), GFP_KERNEL);
 		if (!lane->frames)
 			return -ENOMEM;
 	}
 	if (!buffer->mr && !buffer->host_mr && !lane->cache) {
-		lane->staging_bytes = lane->count * TBV_DMABUF_FRAME_BYTES;
+		/* A credit filler sends only zeros: every frame reads the same
+		 * zeroed page, so it needs one page instead of up to
+		 * dmabuf_credit_max contiguous bytes. Its RELEASE must not fail
+		 * on fragmented memory; without it both rails are quarantined. */
+		lane->staging_bytes = buffer->uncached ? TBV_DMABUF_FRAME_BYTES :
+				      lane->count * TBV_DMABUF_FRAME_BYTES;
 		lane->staging = dma_alloc_coherent(lane->dev, lane->staging_bytes,
 						   &lane->staging_dma, GFP_KERNEL);
 		if (!lane->staging)
@@ -1014,6 +1021,9 @@ static int tbv_dmabuf_batch_alloc_impl(struct tbv_dmabuf_batch *batch,
 					TBV_DMABUF_FRAME_BYTES, &f->frame.buffer_phy);
 				if (ret)
 					return ret;
+			} else if (buffer->uncached) {
+				/* dma_alloc_coherent() returns zeroed memory. */
+				f->frame.buffer_phy = lane->staging_dma;
 			} else {
 				f->frame.buffer_phy = lane->staging_dma +
 					n * TBV_DMABUF_FRAME_BYTES;
@@ -1028,7 +1038,8 @@ static int tbv_dmabuf_batch_alloc_impl(struct tbv_dmabuf_batch *batch,
 		}
 	/* The lane covers a contiguous, validated slice of the same WR.
 	 * Copy only its payload, retaining the existing per-MR bounds checks. */
-	if (tx && !buffer->mr && !buffer->host_mr && dmabuf_coalesce_copy) {
+	if (tx && !buffer->mr && !buffer->host_mr && !buffer->uncached &&
+	    dmabuf_coalesce_copy) {
 		u32 offset = lane->first * TBV_DMABUF_FRAME_BYTES;
 		u32 bytes = min_t(u32, lane->staging_bytes, m->bytes - offset);
 		int ret = buffer->copy(buffer->context, m->offset + offset,
